@@ -1,0 +1,5 @@
+node_modules/
+.lib-staging/
+.lib-old/
+.DS_Store
+*.log
