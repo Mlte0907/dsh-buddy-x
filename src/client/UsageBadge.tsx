@@ -5,7 +5,7 @@ import { currentProviderId, isWorkbuddyProvider, isGlobalProvider } from './prov
 import styles from './styles.module.css'
 
 const SNAPSHOT_ENDPOINT = '/api/dsh-buddy-x/snapshot'
-const POLL_MS = 20000
+const POLL_MS = 120000
 const GREEN = '#2f9e63'
 const BLUE = '#3b82f6'
 const PANEL_W = 272
@@ -122,7 +122,7 @@ export function UsageBadge(): React.ReactElement | null {
       inFlight = true
       if (manual) setBusy(true)
       try {
-        const url = `${SNAPSHOT_ENDPOINT}?realm=${wbGlobal ? 'global' : 'cn'}`
+        const url = `${SNAPSHOT_ENDPOINT}?realm=${wbGlobal ? 'global' : 'cn'}${manual ? '&force=1' : ''}`
         const res = await fetch(url, { headers: { accept: 'application/json' } })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const json = (await res.json()) as UsageSnapshot

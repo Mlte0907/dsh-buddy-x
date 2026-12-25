@@ -134,9 +134,10 @@ export function UsagePanel(): React.ReactElement {
   const loadAll = React.useCallback(async (manual = false) => {
     if (manual) setBusy(true)
     try {
+      const q = manual ? '?force=1' : ''
       const [sRes, pRes] = await Promise.all([
-        fetch(`${API_BASE}/snapshot`, { headers: { accept: 'application/json' } }).then((r) => r.json()),
-        fetch(`${API_BASE}/panel`, { headers: { accept: 'application/json' } }).then((r) => r.json()),
+        fetch(`${API_BASE}/snapshot${q}`, { headers: { accept: 'application/json' } }).then((r) => r.json()),
+        fetch(`${API_BASE}/panel${q}`, { headers: { accept: 'application/json' } }).then((r) => r.json()),
       ])
       setSnap(sRes as UsageSnapshot)
       setPanel(pRes as PanelResponse)
@@ -149,7 +150,7 @@ export function UsagePanel(): React.ReactElement {
 
   React.useEffect(() => {
     void loadAll(false)
-    const timer = setInterval(() => { void loadAll(false) }, 20000)
+    const timer = setInterval(() => { void loadAll(false) }, 120000)
     return () => {
       clearInterval(timer)
       if (pollTimerRef.current) clearInterval(pollTimerRef.current)
@@ -367,6 +368,10 @@ export function UsagePanel(): React.ReactElement {
               ＋ 国际版
             </button>
           </div>
+        </div>
+
+        <div className={styles.sub} style={{ marginTop: 4 }}>
+          同 IP 单号粘性保护已开启：优先复用当前主力号，仅限流/耗尽/失效时自动切号
         </div>
 
         <div className={styles.acctList}>

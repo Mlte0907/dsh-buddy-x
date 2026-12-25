@@ -1,6 +1,6 @@
 {
   "name": "dsh-buddy-x",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "BuddyX (dsh-buddy-x): Native DSH 0.3+/0.4+ WorkBuddy credit monitor, 24h token window tracker, multi-account manager, daily auto check-in, and optional direct LLM provider.",
   "type": "module",
   "main": "lib/index.js",

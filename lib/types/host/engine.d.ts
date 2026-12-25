@@ -5,7 +5,7 @@ export interface WireMessage {
     tool_calls?: unknown[];
     tool_call_id?: string;
 }
-export declare function headersOf(a: AccountRecord, stream: boolean): Record<string, string>;
+export declare function headersOf(a: AccountRecord, stream: boolean, conversationSeed?: string): Record<string, string>;
 /**
  * WorkBuddy 渠道校验（11128）：system 开场必须固定；
  * 将 harness 的开头 system/developer 合并进 `<instructions>` 用户消息。

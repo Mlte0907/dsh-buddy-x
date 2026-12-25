@@ -78,6 +78,7 @@ test('engine: streamChatRaw refreshes once on 401 HTML and fails over with reada
         assert.ok(!/<html>|openresty/i.test(err.message), `unexpected HTML in error: ${err.message}`)
         assert.match(err.message, /登录已失效/)
         assert.match(err.message, /revoked/i)
+        assert.equal((err.message.match(/WorkBuddy HTTP 401（登录已失效/g) || []).length, 1, `duplicate 401 prefix: ${err.message}`)
         return true
       },
     )
@@ -92,7 +93,7 @@ test('engine: streamChatRaw refreshes once on 401 HTML and fails over with reada
   }
 })
 
-test('pacing: concurrent requests spread across distinct accounts with per-account concurrency <= 1', async () => {
+test('pacing: spread strategy distributes concurrent requests across distinct accounts with per-account concurrency <= 1', async () => {
   const cfgDir = setupTempConfig()
   const auth = await import('../lib/host/auth.js')
   const engine = await import('../lib/host/engine.js')
@@ -100,6 +101,7 @@ test('pacing: concurrent requests spread across distinct accounts with per-accou
   auth.clearAccountHealth()
   pacing.resetPacingState()
   pacing.configurePacing({
+    strategy: 'spread',
     maxConcurrencyPerAccount: 1,
     minAccountIntervalMs: 80,
     maxAccountRpm: 100,
@@ -145,7 +147,7 @@ test('pacing: concurrent requests spread across distinct accounts with per-accou
   }
 })
 
-test('pacing: most-credits mode switches to another account while top account cools down', async () => {
+test('pacing: most-credits in spread strategy switches to another account while top account cools down', async () => {
   const cfgDir = setupTempConfig()
   const auth = await import('../lib/host/auth.js')
   const engine = await import('../lib/host/engine.js')
@@ -153,6 +155,7 @@ test('pacing: most-credits mode switches to another account while top account co
   auth.clearAccountHealth()
   pacing.resetPacingState()
   pacing.configurePacing({
+    strategy: 'spread',
     maxConcurrencyPerAccount: 1,
     minAccountIntervalMs: 300,
     maxAccountRpm: 100,
@@ -192,6 +195,7 @@ test('pacing: enforces realm concurrency & spacing and releases cleanly on Abort
   const pacing = await import('../lib/host/pacing.js')
   pacing.resetPacingState()
   pacing.configurePacing({
+    strategy: 'spread',
     maxConcurrencyPerAccount: 1,
     minAccountIntervalMs: 0,
     maxAccountRpm: 100,
@@ -229,5 +233,115 @@ test('pacing: enforces realm concurrency & spacing and releases cleanly on Abort
     assert.equal(pacing.getPacingSnapshot().realms.cn.inFlight, 0)
   } finally {
     pacing.resetPacingState()
+  }
+})
+
+test('pacing: default sticky strategy reuses same account until failover, then stays on backup', async () => {
+  const cfgDir = setupTempConfig()
+  const auth = await import('../lib/host/auth.js')
+  const engine = await import('../lib/host/engine.js')
+  const pacing = await import('../lib/host/pacing.js')
+  auth.clearAccountHealth()
+  pacing.resetPacingState()
+  pacing.configurePacing({
+    minAccountIntervalMs: 30,
+    minRealmIntervalMs: 0,
+    realmJitterMs: 0,
+    maxAccountRpm: 100,
+    maxRealmRpm: 100,
+  })
+  assert.equal(pacing.getPacingSnapshot().config.strategy, 'sticky')
+
+  const origFetch = globalThis.fetch
+  const future = Date.now() + 3600_000
+  auth.addAccount({ id: 'st1', name: 'Primary', uid: 'ust1', access: 'tok-st1', expires: future })
+  auth.addAccount({ id: 'st2', name: 'Backup', uid: 'ust2', access: 'tok-st2', expires: future })
+
+  const seen = []
+  let failPrimary = false
+  globalThis.fetch = async (_url, opts) => {
+    const tok = opts.headers.authorization
+    seen.push(tok)
+    if (failPrimary && tok === 'Bearer tok-st1') {
+      return new Response('quota exhausted', { status: 402 })
+    }
+    return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n', { status: 200 })
+  }
+
+  try {
+    // 1. Sequential and concurrent requests stick to primary account
+    await Promise.all([
+      consumeStream(engine.streamChatRaw({ model: 'hy4flash-free', realm: 'cn', messages: [{ role: 'user', content: 'a' }] })),
+      consumeStream(engine.streamChatRaw({ model: 'hy4flash-free', realm: 'cn', messages: [{ role: 'user', content: 'b' }] })),
+    ])
+    assert.deepEqual(seen, ['Bearer tok-st1', 'Bearer tok-st1'])
+
+    // 2. Primary hits 402 -> cools down 60m, fails over to backup, and subsequent request sticks to backup
+    failPrimary = true
+    await consumeStream(engine.streamChatRaw({ model: 'hy4flash-free', realm: 'cn', messages: [{ role: 'user', content: 'c' }] }))
+    assert.ok((auth.getAccountHealth('st1')?.cooldownUntil || 0) > Date.now() + 30 * 60_000)
+    await consumeStream(engine.streamChatRaw({ model: 'hy4flash-free', realm: 'cn', messages: [{ role: 'user', content: 'd' }] }))
+    assert.deepEqual(seen, ['Bearer tok-st1', 'Bearer tok-st1', 'Bearer tok-st1', 'Bearer tok-st2', 'Bearer tok-st2'])
+    assert.equal(pacing.getStickyAccountId('cn'), 'st2')
+  } finally {
+    globalThis.fetch = origFetch
+    auth.clearAccountHealth()
+    pacing.resetPacingState()
+    fs.rmSync(cfgDir, { recursive: true, force: true })
+  }
+})
+
+test('engine: keeps x-conversation-id stable within same conversation and varies across conversations', async () => {
+  const cfgDir = setupTempConfig()
+  const auth = await import('../lib/host/auth.js')
+  const engine = await import('../lib/host/engine.js')
+  const pacing = await import('../lib/host/pacing.js')
+  auth.clearAccountHealth()
+  pacing.resetPacingState()
+  pacing.configurePacing({
+    minAccountIntervalMs: 0,
+    minRealmIntervalMs: 0,
+    realmJitterMs: 0,
+    maxAccountRpm: 100,
+    maxRealmRpm: 100,
+  })
+
+  const origFetch = globalThis.fetch
+  const convIds = []
+  globalThis.fetch = async (_url, opts) => {
+    convIds.push(opts.headers['x-conversation-id'])
+    return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n', { status: 200 })
+  }
+
+  const acc = auth.addAccount({ id: 'cv1', name: 'Conv', uid: 'ucv1', access: 'tok-cv1', expires: Date.now() + 3600_000 })
+  try {
+    await consumeStream(engine.streamChatRaw({
+      model: 'hy4flash-free',
+      auth: acc,
+      messages: [{ role: 'user', content: '第一轮问题' }],
+    }))
+    await consumeStream(engine.streamChatRaw({
+      model: 'hy4flash-free',
+      auth: acc,
+      messages: [
+        { role: 'user', content: '第一轮问题' },
+        { role: 'assistant', content: '回答' },
+        { role: 'user', content: '继续追问' },
+      ],
+    }))
+    await consumeStream(engine.streamChatRaw({
+      model: 'hy4flash-free',
+      auth: acc,
+      messages: [{ role: 'user', content: '全新的另一个对话' }],
+    }))
+    assert.equal(convIds.length, 3)
+    assert.match(convIds[0], /^[0-9a-f]{32}$/)
+    assert.equal(convIds[0], convIds[1])
+    assert.notEqual(convIds[0], convIds[2])
+  } finally {
+    globalThis.fetch = origFetch
+    auth.clearAccountHealth()
+    pacing.resetPacingState()
+    fs.rmSync(cfgDir, { recursive: true, force: true })
   }
 })

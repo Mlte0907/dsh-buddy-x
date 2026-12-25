@@ -332,8 +332,9 @@ test('auth: claimDailyCheckin and fetchCheckinStatus reject 401 HTML and auto-re
 test('snapshot: successful fetchCredits preserves existing chat cooldownUntil', async () => {
   const { target, legacy } = setupIsolatedEnv()
   const auth = await import('../lib/host/auth.js')
-  const { snapshot } = await import('../lib/host/snapshot.js')
+  const { snapshot, clearSnapshotCache } = await import('../lib/host/snapshot.js')
   auth.clearAccountHealth()
+  clearSnapshotCache()
   const origFetch = globalThis.fetch
 
   try {
@@ -342,25 +343,40 @@ test('snapshot: successful fetchCredits preserves existing chat cooldownUntil', 
     const cooldownTarget = Date.now() + 15 * 60_000
     auth.recordAccountHealth('sn1', { cooldownUntil: cooldownTarget, authExpired: true })
 
-    globalThis.fetch = async () => new Response(JSON.stringify({
-      code: 0,
-      data: {
-        SubscriptionPackageName: '体验版',
-        IsPaidUser: false,
-        Packages: [{ CycleTotalCapacity: 1000, CycleUsedCapacity: 100, CycleRemainCapacity: 900 }],
-        CreditGroups: [],
-      },
-    }), { status: 200 })
+    let fetchCount = 0
+    globalThis.fetch = async () => {
+      fetchCount++
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          SubscriptionPackageName: '体验版',
+          IsPaidUser: false,
+          Packages: [{ CycleTotalCapacity: 1000, CycleUsedCapacity: 100, CycleRemainCapacity: 900 }],
+          CreditGroups: [],
+        },
+      }), { status: 200 })
+    }
 
-    const snap = await snapshot({ mode: 'direct', fallbackMagpie: false })
+    const snap = await snapshot({ mode: 'direct', fallbackMagpie: false, force: true, staggerMs: 0 })
     assert.equal(snap.ok, true)
+    assert.equal(fetchCount, 1)
     const health = auth.getAccountHealth('sn1')
     assert.equal(health?.authExpired, false)
     assert.equal(health?.remainingCredits, 900)
     assert.equal(health?.cooldownUntil, cooldownTarget)
+
+    // Non-forced call hits cache without extra upstream fetch
+    const cachedSnap = await snapshot({ mode: 'direct', fallbackMagpie: false, staggerMs: 0 })
+    assert.equal(cachedSnap.ok, true)
+    assert.equal(fetchCount, 1)
+
+    // Forced call bypasses cache and queries upstream again
+    await snapshot({ mode: 'direct', fallbackMagpie: false, force: true, staggerMs: 0 })
+    assert.equal(fetchCount, 2)
   } finally {
     globalThis.fetch = origFetch
     auth.clearAccountHealth()
+    clearSnapshotCache()
     fs.rmSync(target, { recursive: true, force: true })
     fs.rmSync(legacy, { recursive: true, force: true })
   }

@@ -368,7 +368,11 @@ export function formatWorkBuddyHttpError(
 
   const wwwDesc = parseWwwAuthenticate(wwwAuth)
   if (status === 401) {
-    const detail = String(extraReason || '').trim() || wwwDesc || jsonMsg || '会话已被吊销或过期'
+    const trimmedExtra = String(extraReason || '').trim()
+    if (trimmedExtra.startsWith('WorkBuddy HTTP 401（登录已失效')) {
+      return trimmedExtra
+    }
+    const detail = trimmedExtra || wwwDesc || jsonMsg || '会话已被吊销或过期'
     return `WorkBuddy HTTP 401（登录已失效，请在「设置 → WorkBuddy 用量」重新登录）: ${detail}`
   }
   if (status === 403 && code === 11140) {

@@ -16,6 +16,7 @@ import {
   defaultDomainForRealm,
   fetchAccount,
   fetchCheckinStatus,
+  getAccountHealth,
   listAccounts,
   loginPoll,
   peekAccounts,
@@ -35,7 +36,7 @@ import {
 import { envDiagnostics, installLiveSection } from './compat.js'
 import { detectMagpie, MAGPIE_INSTALL_URL, readMode, writeMode } from './mode.js'
 import { getPacingSnapshot } from './pacing.js'
-import { snapshot } from './snapshot.js'
+import { clearSnapshotCache, snapshot } from './snapshot.js'
 import { configFile, readJsonSafe, writeJsonAtomic } from './storage.js'
 
 export const name = 'buddy-x'
@@ -221,17 +222,61 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
     ctx.logger?.info?.(`[buddy-x] env ok: dsh=${env0.dsh || 'unknown'} plugin=${env0.plugin}`)
   }
 
+  const CHECKIN_CACHE_TTL_MS = 10 * 60_000
+  const QUERY_STAGGER_MS = 500
+  const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+  const localDayKey = (ts: number): string => {
+    const d = new Date(ts)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+  let checkinPanelCache: {
+    at: number
+    checkinStatus: CheckinStatus | null
+    checkinAccounts: AccountCheckinItem[]
+    checkedInCount: number
+  } | null = null
+  const invalidateCaches = () => {
+    clearSnapshotCache()
+    checkinPanelCache = null
+  }
+
   const runCheckin = async (reason: string): Promise<CheckinRunLog> => {
     const out: CheckinRunLog = { at: Date.now(), reason, results: [] }
     try {
+      const prev = reason !== 'manual' ? readCheckinLog() : null
+      const doneToday = new Set<string>()
+      if (prev && localDayKey(prev.at) === localDayKey(Date.now())) {
+        for (const item of prev.results || []) {
+          if (item && (item.status === 'claimed' || item.status === 'already') && item.name) {
+            doneToday.add(item.name)
+          }
+        }
+      }
       // 官方国内版与国际版 5.12.5+ 均已开放每日签到。
       const accounts = await peekAccounts()
+      let queried = 0
       for (const a of accounts) {
+        const label = a.name || a.id
+        if (reason !== 'manual' && doneToday.has(label)) {
+          const prevItem = prev?.results.find((r) => r.name === label)
+          if (prevItem) out.results.push(prevItem)
+          continue
+        }
+        if (reason !== 'manual' && getAccountHealth(a.id)?.authExpired === true) {
+          out.results.push({
+            name: label,
+            status: 'error',
+            msg: '登录已失效，已跳过自动签到',
+          })
+          continue
+        }
+        if (queried > 0) await sleepMs(QUERY_STAGGER_MS)
+        queried++
         try {
           const st = await fetchCheckinStatus(a)
           if (st?.today_checked_in) {
             out.results.push({
-              name: a.name || a.id,
+              name: label,
               status: 'already',
               streak: Number(st.streak_days) || 0,
               credit: Number(st.today_credit) || Number(st.daily_credit) || 0,
@@ -240,14 +285,14 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
           }
           const r = await claimDailyCheckin(a)
           out.results.push({
-            name: a.name || a.id,
+            name: label,
             status: r.ok ? (r.already ? 'already' : 'claimed') : 'failed',
             msg: r.msg,
             credit: Number(r.data?.today_credit) || Number(st?.daily_credit) || 0,
           })
         } catch (error) {
           out.results.push({
-            name: a.name || a.id,
+            name: label,
             status: 'error',
             msg: error instanceof Error ? error.message : String(error),
           })
@@ -261,53 +306,65 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
       })
     }
     writeCheckinLog(out)
+    invalidateCaches()
     return out
   }
 
-  const buildPanel = async (): Promise<Omit<PanelResponse, 'ok'>> => {
+  const buildPanel = async (force = false): Promise<Omit<PanelResponse, 'ok'>> => {
     const acc = listAccounts()
     let detected = false
     try { detected = await detectMagpie() } catch {}
     const env = envDiagnostics(ctx)
     const mode = readMode()
     let checkinStatus: CheckinStatus | null = null
-    const checkinAccounts: AccountCheckinItem[] = []
+    let checkinAccounts: AccountCheckinItem[] = []
     let checkedInCount = 0
-    try {
-      const accounts = await peekAccounts()
-      const items = await Promise.all(
-        accounts.map(async (a): Promise<{ item: AccountCheckinItem; raw?: CheckinStatus }> => {
+    if (!force && checkinPanelCache && Date.now() - checkinPanelCache.at < CHECKIN_CACHE_TTL_MS) {
+      checkinStatus = checkinPanelCache.checkinStatus
+      checkinAccounts = checkinPanelCache.checkinAccounts
+      checkedInCount = checkinPanelCache.checkedInCount
+    } else {
+      try {
+        const accounts = await peekAccounts()
+        let queried = 0
+        for (const a of accounts) {
+          const label = a.name || a.uid || a.id
+          if (!force && getAccountHealth(a.id)?.authExpired === true) {
+            checkinAccounts.push({
+              id: a.id,
+              name: label,
+              ok: false,
+              error: '登录已失效，请在「设置 → WorkBuddy 用量」重新登录',
+            })
+            continue
+          }
+          if (queried > 0) await sleepMs(QUERY_STAGGER_MS)
+          queried++
           try {
             const st = await fetchCheckinStatus(a)
-            return {
-              item: {
-                id: a.id,
-                name: a.name || a.uid || a.id,
-                ok: true,
-                checkedIn: Boolean(st?.today_checked_in),
-                streakDays: Number(st?.streak_days) || 0,
-                dailyCredit: Number(st?.daily_credit) || 0,
-              },
-              raw: st,
+            const item: AccountCheckinItem = {
+              id: a.id,
+              name: label,
+              ok: true,
+              checkedIn: Boolean(st?.today_checked_in),
+              streakDays: Number(st?.streak_days) || 0,
+              dailyCredit: Number(st?.daily_credit) || 0,
             }
+            checkinAccounts.push(item)
+            if (item.checkedIn) checkedInCount++
+            if (!checkinStatus && st) checkinStatus = st
           } catch (error) {
-            return {
-              item: {
-                id: a.id,
-                name: a.name || a.uid || a.id,
-                ok: false,
-                error: error instanceof Error ? error.message : String(error),
-              },
-            }
+            checkinAccounts.push({
+              id: a.id,
+              name: label,
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            })
           }
-        }),
-      )
-      for (const entry of items) {
-        checkinAccounts.push(entry.item)
-        if (entry.item.ok && entry.item.checkedIn) checkedInCount++
-        if (!checkinStatus && entry.raw) checkinStatus = entry.raw
-      }
-    } catch {}
+        }
+        checkinPanelCache = { at: Date.now(), checkinStatus, checkinAccounts, checkedInCount }
+      } catch {}
+    }
     return {
       ...acc,
       viaMagpie: mode.viaMagpie,
@@ -347,12 +404,14 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
       try {
         const mode = readMode()
         let realm: AccountRealm | undefined
+        let force = false
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1')
           const r = u.searchParams.get('realm')
           if (r === 'cn' || r === 'global') realm = r
+          force = u.searchParams.get('force') === '1'
         } catch {}
-        const payload = await snapshot({ mode: mode.viaMagpie ? 'magpie' : 'direct', fallbackMagpie: true, realm })
+        const payload = await snapshot({ mode: mode.viaMagpie ? 'magpie' : 'direct', fallbackMagpie: true, realm, force })
         sendJSON(res, payload)
       } catch (error) {
         sendJSON(res, {
@@ -371,6 +430,11 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
     path: '/api/dsh-buddy-x/panel',
     handler: async (req, res) => {
       try {
+        let force = false
+        try {
+          const u = new URL(req.url || '/', 'http://127.0.0.1')
+          force = u.searchParams.get('force') === '1'
+        } catch {}
         if (req.method === 'POST') {
           const j = await readBodyJson(req)
           if (typeof j.viaMagpie === 'boolean') {
@@ -381,9 +445,12 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
           }
           if (typeof j.autoCheckin === 'boolean') writeMode({ autoCheckin: j.autoCheckin })
           if (typeof j.mode === 'string' || typeof j.active === 'string') setMode(j.mode, j.active)
-          if (j.checkinNow === true) await runCheckin('manual')
+          if (j.checkinNow === true) {
+            await runCheckin('manual')
+            force = true
+          }
         }
-        sendJSON(res, { ok: true, ...(await buildPanel()) })
+        sendJSON(res, { ok: true, ...(await buildPanel(force)) })
       } catch (error) {
         sendJSON(res, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -416,7 +483,8 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
         const result = removeAccount(id)
         if (!result.removed) return sendJSON(res, { ok: false, error: 'account-not-found' }, 404)
         clearGlobalModelsCache()
-        sendJSON(res, { ok: true, ...(await buildPanel()) })
+        invalidateCaches()
+        sendJSON(res, { ok: true, ...(await buildPanel(true)) })
       } catch (error) {
         sendJSON(res, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -482,7 +550,8 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
           await fetchGlobalModels(acc, true).catch(() => {})
         }
         loginStates.delete(state)
-        sendJSON(res, { ok: true, status: 'done', account: { id: acc.id, name: acc.name, uid: acc.uid, realm: acc.realm }, ...(await buildPanel()) })
+        invalidateCaches()
+        sendJSON(res, { ok: true, status: 'done', account: { id: acc.id, name: acc.name, uid: acc.uid, realm: acc.realm }, ...(await buildPanel(true)) })
       } catch (error) {
         sendJSON(res, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }

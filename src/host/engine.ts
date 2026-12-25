@@ -42,11 +42,11 @@ export interface WireMessage {
   tool_call_id?: string
 }
 
-export function headersOf(a: AccountRecord, stream: boolean): Record<string, string> {
+export function headersOf(a: AccountRecord, stream: boolean, conversationSeed?: string): Record<string, string> {
   const realm = resolveRealm(a.realm, a.domain)
   const origin = originForRealm(realm)
   const seed = a.uid || a.id || 'buddy-x'
-  const convId = randomHex32()
+  const convId = conversationSeed ? stableHex32(seed, `conv:${conversationSeed}`) : randomHex32()
   const convReqId = randomHex32()
   const msgId = randomHex32()
   return {
@@ -232,9 +232,13 @@ export async function* streamChatRaw(o: StreamChatOptions): AsyncGenerator<strin
     throw new Error('WorkBuddy 未登录（请在 设置 → WorkBuddy 用量 中添加账号）')
   }
 
+  const shapedMessages = shapeMessages(o.messages)
+  const firstUserMsg = shapedMessages.find((m) => m && m.role === 'user')
+  const conversationSeed = firstUserMsg ? textOf(firstUserMsg.content).slice(0, 256) : ''
+
   const body = {
     model: stripProviderPrefix(o.model),
-    messages: shapeMessages(o.messages),
+    messages: shapedMessages,
     stream: true,
     stream_options: { include_usage: true },
     ...(o.tools && o.tools.length > 0 ? { tools: o.tools } : {}),
@@ -269,7 +273,7 @@ export async function* streamChatRaw(o: StreamChatOptions): AsyncGenerator<strin
       try {
         res = await fetch(`${baseUrl}/v2/chat/completions`, {
           method: 'POST',
-          headers: headersOf(a, true),
+          headers: headersOf(a, true, conversationSeed),
           body: JSON.stringify(body),
           signal: o.signal,
         })
@@ -290,7 +294,7 @@ export async function* streamChatRaw(o: StreamChatOptions): AsyncGenerator<strin
             baseUrl = baseUrlForRealm(realm)
             const retryRes = await fetch(`${baseUrl}/v2/chat/completions`, {
               method: 'POST',
-              headers: headersOf(a, true),
+              headers: headersOf(a, true, conversationSeed),
               body: JSON.stringify(body),
               signal: o.signal,
             })
@@ -319,6 +323,9 @@ export async function* streamChatRaw(o: StreamChatOptions): AsyncGenerator<strin
         const err = new Error(formatWorkBuddyHttpError(res.status, t, wwwAuth)) as Error & { status?: number }
         err.status = res.status
         lastErr = err
+        if (res.status === 402) {
+          recordAccountHealth(a.id, { cooldownUntil: Date.now() + 60 * 60_000 })
+        }
         if (res.status === 429) {
           const reset = parseReset(t)
           if (reset) pinWindow(reset, t)

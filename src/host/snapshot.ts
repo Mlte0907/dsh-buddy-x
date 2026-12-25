@@ -12,7 +12,7 @@ import type {
   TodayUsedSummary,
   UsageSnapshot,
 } from '../shared/types.js'
-import { fetchCredits, peekAccounts, recordAccountHealth, resolveRealm } from './auth.js'
+import { fetchCredits, getAccountHealth, peekAccounts, recordAccountHealth, resolveRealm } from './auth.js'
 import { MAGPIE_BASE, readMode } from './mode.js'
 import { readJsonSafe, resolveConfigDir } from './storage.js'
 import { computeTokenWindow } from './tokenwindow.js'
@@ -21,6 +21,15 @@ import { recordDirectUsage } from './usage-ledger.js'
 const REQUEST_TIMEOUT_MS = 6000
 const HISTORY_LIMIT = 32
 const HOURLY_HOURS = 12
+const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 5 * 60_000
+const DEFAULT_QUERY_STAGGER_MS = 500
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+const snapshotCache = new Map<string, { at: number; data: UsageSnapshot }>()
+
+export function clearSnapshotCache(): void {
+  snapshotCache.clear()
+}
 
 function localDateKey(d?: Date): string {
   const dt = d instanceof Date ? d : new Date()
@@ -153,6 +162,9 @@ export interface SnapshotOptions {
   mode?: 'direct' | 'magpie'
   fallbackMagpie?: boolean
   realm?: AccountRealm
+  force?: boolean
+  cacheTtlMs?: number
+  staggerMs?: number
 }
 
 export async function snapshot(options: SnapshotOptions = {}): Promise<UsageSnapshot> {
@@ -160,25 +172,58 @@ export async function snapshot(options: SnapshotOptions = {}): Promise<UsageSnap
   const gateway = options.gateway || MAGPIE_BASE
   const fetchedAt = new Date().toISOString()
   const viaMagpie = options.mode === 'magpie' || (options.mode !== 'direct' && readMode().viaMagpie)
+  const cacheKey = options.realm || 'all'
+  const cacheTtlMs = typeof options.cacheTtlMs === 'number' && options.cacheTtlMs >= 0
+    ? options.cacheTtlMs
+    : DEFAULT_SNAPSHOT_CACHE_TTL_MS
+  const staggerMs = typeof options.staggerMs === 'number' && options.staggerMs >= 0
+    ? options.staggerMs
+    : DEFAULT_QUERY_STAGGER_MS
+
+  if (!viaMagpie && !options.force && cacheTtlMs > 0) {
+    const cached = snapshotCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < cacheTtlMs) {
+      return cached.data
+    }
+  }
 
   if (!viaMagpie) {
-    const accounts = await peekAccounts()
+    const allAccounts = await peekAccounts()
+    const accounts = options.realm && !options.force
+      ? allAccounts.filter((a) => resolveRealm(a.realm, a.domain) === options.realm)
+      : allAccounts
     if (accounts.length > 0) {
-      const results = await Promise.all(
-        accounts.map(async (acc) => {
-          try {
-            const c = await fetchCredits(acc)
-            recordAccountHealth(acc.id, { remainingCredits: c.credits.remaining, authExpired: false })
-            return { acc, ok: true as const, data: c }
-          } catch (error) {
-            const msg = errorMessage(error)
-            const authExpired = Boolean((error as { authExpired?: boolean })?.authExpired)
-              || /HTTP 401|revoked|invalid_grant|12153|登录已失效/i.test(msg)
-            if (authExpired) recordAccountHealth(acc.id, { authExpired: true })
-            return { acc, ok: false as const, error: msg, authExpired }
-          }
-        }),
-      )
+      const results: Array<
+        | { acc: (typeof accounts)[number]; ok: true; data: Awaited<ReturnType<typeof fetchCredits>> }
+        | { acc: (typeof accounts)[number]; ok: false; error: string; authExpired: boolean }
+      > = []
+      let queriedUpstream = 0
+      for (const acc of accounts) {
+        if (!options.force && getAccountHealth(acc.id)?.authExpired === true) {
+          results.push({
+            acc,
+            ok: false,
+            error: '登录已失效，请在「设置 → WorkBuddy 用量」重新登录',
+            authExpired: true,
+          })
+          continue
+        }
+        if (queriedUpstream > 0 && staggerMs > 0) {
+          await sleep(staggerMs)
+        }
+        queriedUpstream++
+        try {
+          const c = await fetchCredits(acc)
+          recordAccountHealth(acc.id, { remainingCredits: c.credits.remaining, authExpired: false })
+          results.push({ acc, ok: true, data: c })
+        } catch (error) {
+          const msg = errorMessage(error)
+          const authExpired = Boolean((error as { authExpired?: boolean })?.authExpired)
+            || /HTTP 401|revoked|invalid_grant|12153|登录已失效/i.test(msg)
+          if (authExpired) recordAccountHealth(acc.id, { authExpired: true })
+          results.push({ acc, ok: false, error: msg, authExpired })
+        }
+      }
 
       const accountSnapshots: AccountQuotaSnapshot[] = results.map((r) =>
         r.ok
@@ -235,7 +280,7 @@ export async function snapshot(options: SnapshotOptions = {}): Promise<UsageSnap
         const ledger = recordDirectUsage(
           okResults.map((r) => ({ id: r.acc.id, used: Number(r.data.credits.amount) || 0 })),
         )
-        return {
+        const snap: UsageSnapshot = {
           ok: true,
           available: true,
           provider: options.realm === 'global' ? 'workbuddy-ai' : 'workbuddy',
@@ -264,6 +309,8 @@ export async function snapshot(options: SnapshotOptions = {}): Promise<UsageSnap
           window: primary.data.credits,
           accounts: accountSnapshots,
         }
+        snapshotCache.set(cacheKey, { at: Date.now(), data: snap })
+        return snap
       }
 
       if (options.fallbackMagpie === false) {
