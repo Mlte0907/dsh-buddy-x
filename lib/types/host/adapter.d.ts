@@ -35,6 +35,12 @@ export declare class WorkBuddyAdapter {
     resolveModel(provider: string, model: string): Promise<any>;
     providerRetryPolicy(_provider: string): undefined;
     imageRequestPricing(_provider: string, _model: string): undefined;
+    /**
+     * 0.4 契约：ImageRequestTarget = { width, height, maxImageBytes, imageTargetBytes }
+     * （dsh-attachment/src/types.ts:142-151）。maxImageBytes 是硬上限，imageTargetBytes 是
+     * 不大于硬上限的首选编码字节目标；返回 maxBytes 等旧字段会被宿主校验判为非法目标，
+     * 本地附件请求会抛 INVALID_ATTACHMENT_REF 并静默走 fallback。
+     */
     imageRequestTarget(_provider: string, _model: string, image: {
         width?: number;
         height?: number;
@@ -43,9 +49,9 @@ export declare class WorkBuddyAdapter {
         width: number;
         height: number;
         maxImageBytes: number;
-        maxBytes: number;
+        imageTargetBytes: number;
     };
-    loadImages(messages: any[] | undefined, signal?: AbortSignal): Promise<Map<string, any>>;
+    loadImages(model: string, messages: any[] | undefined, signal?: AbortSignal): Promise<Map<string, any>>;
     prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<any>;
     stream(options: any): AsyncGenerator<any>;
     run(options: any): AsyncGenerator<any>;

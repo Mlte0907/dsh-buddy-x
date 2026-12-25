@@ -71,12 +71,15 @@ export declare function setMode(mode?: string, active?: string): {
     active: string;
     accounts: AccountPublic[];
 };
+export declare function parseWwwAuthenticate(header?: string | null): string;
+export declare function formatWorkBuddyHttpError(status: number, bodyText: string, wwwAuth?: string | null, extraReason?: string): string;
 export declare function isFresh(a: AccountRecord | null | undefined, nowMs?: number): boolean;
 /**
  * 刷新令牌（按账号单飞锁 Singleflight）：
  * 并发调用同一账号的 refreshAuth 会共享同一个在途 Promise，避免上游反重放触发 12153 整链吊销。
  */
 export declare function refreshAuth(a: AccountRecord): Promise<AccountRecord>;
+export declare function isAccountHealthy(a: AccountRecord, nowMs?: number): boolean;
 /** 只读获取排序后的候选账号（刷新过期 token，但绝不推进 rr 轮询指针）。供监控快照、面板与签到使用。 */
 export declare function peekAccounts(): Promise<AccountRecord[]>;
 /**

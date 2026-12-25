@@ -264,19 +264,25 @@ export class WorkBuddyAdapter {
     return undefined
   }
 
+  /**
+   * 0.4 契约：ImageRequestTarget = { width, height, maxImageBytes, imageTargetBytes }
+   * （dsh-attachment/src/types.ts:142-151）。maxImageBytes 是硬上限，imageTargetBytes 是
+   * 不大于硬上限的首选编码字节目标；返回 maxBytes 等旧字段会被宿主校验判为非法目标，
+   * 本地附件请求会抛 INVALID_ATTACHMENT_REF 并静默走 fallback。
+   */
   imageRequestTarget(_provider: string, _model: string, image: { width?: number; height?: number; bytes?: number }): {
     width: number
     height: number
     maxImageBytes: number
-    maxBytes: number
+    imageTargetBytes: number
   } {
     const width = Number(image?.width) > 0 ? Math.round(Number(image.width)) : 2048
     const height = Number(image?.height) > 0 ? Math.round(Number(image.height)) : 2048
     const maxImageBytes = Math.max(Number(image?.bytes) || 0, DEFAULT_MAX_IMAGE_BYTES)
-    return { width, height, maxImageBytes, maxBytes: maxImageBytes }
+    return { width, height, maxImageBytes, imageTargetBytes: Math.min(DEFAULT_MAX_IMAGE_BYTES, maxImageBytes) }
   }
 
-  async loadImages(messages: any[] | undefined, signal?: AbortSignal): Promise<Map<string, any>> {
+  async loadImages(model: string, messages: any[] | undefined, signal?: AbortSignal): Promise<Map<string, any>> {
     const out = new Map<string, any>()
     const attachments = this.deps.resolveAttachments?.()
     const refs = new Map<string, any>()
@@ -297,7 +303,7 @@ export class WorkBuddyAdapter {
       let loaded: any
       if (attachments && typeof attachments.readImageRequest === 'function') {
         try {
-          const target = this.imageRequestTarget(this.realm === 'global' ? 'workbuddy-ai' : 'workbuddy', '', ref)
+          const target = this.imageRequestTarget(this.realm === 'global' ? 'workbuddy-ai' : 'workbuddy', model, ref)
           loaded = await attachments.readImageRequest(ref, target, signal)
         } catch (error) {
           const fallback = readLocalAttachmentFallback(ref)
@@ -327,7 +333,7 @@ export class WorkBuddyAdapter {
   }
 
   async *run(options: any): AsyncGenerator<any> {
-    const images = await this.loadImages(options.messages, options.signal)
+    const images = await this.loadImages(options.model, options.messages, options.signal)
     const messages = serializeMessages(options, images)
     const tools = (options.tools || []).map((t: any) => ({
       type: 'function',

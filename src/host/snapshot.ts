@@ -168,7 +168,7 @@ export async function snapshot(options: SnapshotOptions = {}): Promise<UsageSnap
         accounts.map(async (acc) => {
           try {
             const c = await fetchCredits(acc)
-            recordAccountHealth(acc.id, { remainingCredits: c.credits.remaining, ok: true })
+            recordAccountHealth(acc.id, { remainingCredits: c.credits.remaining, authExpired: false })
             return { acc, ok: true as const, data: c }
           } catch (error) {
             const msg = errorMessage(error)

@@ -12,12 +12,17 @@ import {
   clientProductForRealm,
   clientVersionForRealm,
   defaultDomainForRealm,
+  formatWorkBuddyHttpError,
+  isAccountHealthy,
   originForRealm,
+  readState,
   recordAccountHealth,
+  refreshAuth,
   resolveRealm,
 } from './auth.js'
 import { resolveModelPreferredRealm, stripProviderPrefix } from './catalog.js'
 import { MAGPIE_BASE, readMode } from './mode.js'
+import { acquireCandidateSlot } from './pacing.js'
 import { configFile, writeJsonAtomic } from './storage.js'
 
 const DEFAULT_SYSTEM = 'You are a helpful assistant.'
@@ -238,50 +243,105 @@ export async function* streamChatRaw(o: StreamChatOptions): AsyncGenerator<strin
     ...(o.reasoningEffort === undefined ? {} : { reasoning_effort: o.reasoningEffort }),
   }
 
+  const pinFirst = Boolean(o.auth) || readState().mode === 'single'
+  const triedIds = new Set<string>()
   let lastErr: unknown = null
-  for (const a of accounts) {
-    const realm = resolveRealm(a.realm, a.domain)
-    const baseUrl = baseUrlForRealm(realm)
-    let res: Response
+
+  for (;;) {
+    const untried = accounts.filter((a) => !triedIds.has(a.id))
+    if (untried.length === 0) break
+    const now = Date.now()
+    const healthyUntried = untried.filter((a) => isAccountHealthy(a, now))
+    const pool = healthyUntried.length > 0 ? healthyUntried : untried
+    const slotRealm = resolveRealm(pool[0].realm, pool[0].domain)
+    const slot = await acquireCandidateSlot(pool, slotRealm, {
+      signal: o.signal,
+      pinFirst,
+      isFailover: triedIds.size > 0,
+    })
+
+    let a = slot.account
+    triedIds.add(a.id)
     try {
-      res = await fetch(`${baseUrl}/v2/chat/completions`, {
-        method: 'POST',
-        headers: headersOf(a, true),
-        body: JSON.stringify(body),
-        signal: o.signal,
-      })
-    } catch (e) {
-      if (o.signal?.aborted) throw e
-      lastErr = e
-      continue
-    }
-    if (!res.ok) {
-      const t = await res.text().catch(() => '')
-      const err = new Error(`WorkBuddy HTTP ${res.status} ${t.slice(0, 300)}`) as Error & { status?: number }
-      err.status = res.status
-      lastErr = err
+      let realm = resolveRealm(a.realm, a.domain)
+      let baseUrl = baseUrlForRealm(realm)
+      let res: Response
+      try {
+        res = await fetch(`${baseUrl}/v2/chat/completions`, {
+          method: 'POST',
+          headers: headersOf(a, true),
+          body: JSON.stringify(body),
+          signal: o.signal,
+        })
+      } catch (e) {
+        if (o.signal?.aborted) throw e
+        lastErr = e
+        continue
+      }
+
       if (res.status === 401) {
-        recordAccountHealth(a.id, { authExpired: true })
+        let t = await res.text().catch(() => '')
+        let wwwAuth = res.headers.get('www-authenticate')
+        let refreshErrMsg = ''
+        if (a.refresh) {
+          try {
+            a = await refreshAuth(a)
+            realm = resolveRealm(a.realm, a.domain)
+            baseUrl = baseUrlForRealm(realm)
+            const retryRes = await fetch(`${baseUrl}/v2/chat/completions`, {
+              method: 'POST',
+              headers: headersOf(a, true),
+              body: JSON.stringify(body),
+              signal: o.signal,
+            })
+            res = retryRes
+            if (res.status === 401) {
+              t = await res.text().catch(() => '')
+              wwwAuth = res.headers.get('www-authenticate')
+            }
+          } catch (refreshErr) {
+            if (o.signal?.aborted) throw refreshErr
+            refreshErrMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+          }
+        }
+        if (res.status === 401) {
+          const err = new Error(formatWorkBuddyHttpError(401, t, wwwAuth, refreshErrMsg)) as Error & { status?: number }
+          err.status = 401
+          lastErr = err
+          recordAccountHealth(a.id, { authExpired: true })
+          continue
+        }
       }
-      if (res.status === 429) {
-        const reset = parseReset(t)
-        if (reset) pinWindow(reset, t)
-        recordAccountHealth(a.id, { cooldownUntil: reset || Date.now() + 10 * 60_000 })
+
+      if (!res.ok) {
+        const t = await res.text().catch(() => '')
+        const wwwAuth = res.headers.get('www-authenticate')
+        const err = new Error(formatWorkBuddyHttpError(res.status, t, wwwAuth)) as Error & { status?: number }
+        err.status = res.status
+        lastErr = err
+        if (res.status === 429) {
+          const reset = parseReset(t)
+          if (reset) pinWindow(reset, t)
+          recordAccountHealth(a.id, { cooldownUntil: reset || Date.now() + 10 * 60_000 })
+        }
+        const isAccountRestricted = res.status === 403 && /11140/.test(t)
+        if (isAccountRestricted) {
+          recordAccountHealth(a.id, { cooldownUntil: Date.now() + 30 * 60_000 })
+        }
+        if (res.status === 401 || res.status === 402 || res.status === 429 || isAccountRestricted) continue
+        throw err
       }
-      const isAccountRestricted = res.status === 403 && /11140/.test(t)
-      if (isAccountRestricted) {
-        recordAccountHealth(a.id, { cooldownUntil: Date.now() + 30 * 60_000 })
+
+      if (!res.body) {
+        lastErr = new Error('WorkBuddy 无响应体')
+        continue
       }
-      if (res.status === 401 || res.status === 402 || res.status === 429 || isAccountRestricted) continue
-      throw err
+      recordAccountHealth(a.id, { ok: true })
+      yield* readSSE(res.body)
+      return
+    } finally {
+      slot.release()
     }
-    if (!res.body) {
-      lastErr = new Error('WorkBuddy 无响应体')
-      continue
-    }
-    recordAccountHealth(a.id, { ok: true })
-    yield* readSSE(res.body)
-    return
   }
   throw lastErr || new Error('WorkBuddy 所有账号均失败')
 }

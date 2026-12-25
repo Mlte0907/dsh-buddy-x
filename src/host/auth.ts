@@ -317,8 +317,65 @@ function meterHeaders(a: AccountRecord): Record<string, string> {
 interface WbResponse {
   status: number
   ok: boolean
+  jsonOk: boolean
+  wwwAuthenticate: string
   env: { code?: string | number; msg?: string; data?: any }
   text: string
+}
+
+export function parseWwwAuthenticate(header?: string | null): string {
+  const raw = String(header || '').trim()
+  if (!raw) return ''
+  const desc = raw.match(/error_description="([^"]+)"/i)
+  if (desc && desc[1]) return desc[1].trim()
+  const err = raw.match(/error="([^"]+)"/i)
+  if (err && err[1]) return err[1].trim()
+  return ''
+}
+
+export function formatWorkBuddyHttpError(
+  status: number,
+  bodyText: string,
+  wwwAuth?: string | null,
+  extraReason?: string,
+): string {
+  const text = String(bodyText || '')
+  const isHtml = /^\s*<!doctype|^\s*<html|<head>|<title>/i.test(text)
+  let code: number | undefined
+  let displayZh = ''
+  let jsonMsg = ''
+  if (text && !isHtml) {
+    try {
+      const parsed = JSON.parse(text) as {
+        code?: string | number
+        msg?: string
+        displayMsg?: { zh?: string; en?: string }
+      }
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.code !== undefined) {
+          const n = Number(parsed.code)
+          if (Number.isFinite(n)) code = n
+        }
+        if (typeof parsed.displayMsg?.zh === 'string' && parsed.displayMsg.zh.trim()) {
+          displayZh = parsed.displayMsg.zh.trim()
+        }
+        if (typeof parsed.msg === 'string' && parsed.msg.trim()) {
+          jsonMsg = parsed.msg.trim()
+        }
+      }
+    } catch {}
+  }
+
+  const wwwDesc = parseWwwAuthenticate(wwwAuth)
+  if (status === 401) {
+    const detail = String(extraReason || '').trim() || wwwDesc || jsonMsg || '会话已被吊销或过期'
+    return `WorkBuddy HTTP 401（登录已失效，请在「设置 → WorkBuddy 用量」重新登录）: ${detail}`
+  }
+  if (status === 403 && code === 11140) {
+    return `WorkBuddy HTTP 403 (code 11140): ${displayZh || jsonMsg || '账号存在异常行为，已被限制使用'}`
+  }
+  const detail = displayZh || jsonMsg || wwwDesc || (isHtml ? '' : text.trim().slice(0, 300))
+  return `WorkBuddy HTTP ${status}${detail ? `: ${detail}` : ''}`
 }
 
 async function wbFetch(
@@ -341,14 +398,27 @@ async function wbFetch(
     signal: AbortSignal.timeout(opts.timeout || 20000),
   })
   const text = await res.text()
+  const wwwAuthenticate = res.headers.get('www-authenticate') || ''
   let env: WbResponse['env'] = {}
-  try { env = JSON.parse(text) as WbResponse['env'] } catch {}
-  return { status: res.status, ok: res.ok, env, text }
+  let jsonOk = false
+  if (text) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        env = parsed as WbResponse['env']
+        jsonOk = true
+      }
+    } catch {}
+  }
+  return { status: res.status, ok: res.ok, jsonOk, wwwAuthenticate, env, text }
 }
 
 function dataOf(r: WbResponse): any {
   if (!r.ok) {
-    throw new Error(`WorkBuddy HTTP ${r.status}${r.env?.msg ? `: ${r.env.msg}` : ''}`)
+    throw new Error(formatWorkBuddyHttpError(r.status, r.text, r.wwwAuthenticate))
+  }
+  if (!r.jsonOk) {
+    throw new Error(`WorkBuddy 响应非 JSON (HTTP ${r.status})`)
   }
   const code = Number.parseInt(String(r.env?.code ?? 0), 10) || 0
   if (code) {
@@ -436,13 +506,15 @@ async function freshAccounts(): Promise<{ state: AccountPoolState; accounts: Acc
   return { state: s, accounts: out }
 }
 
-function isHealthy(a: AccountRecord, nowMs: number): boolean {
+export function isAccountHealthy(a: AccountRecord, nowMs = Date.now()): boolean {
   const h = accountHealthMap.get(a.id)
   if (!h) return true
   if (h.authExpired) return false
   if (typeof h.cooldownUntil === 'number' && h.cooldownUntil > nowMs) return false
   return true
 }
+
+const isHealthy = isAccountHealthy
 
 function orderByMode(state: AccountPoolState, accounts: AccountRecord[]): AccountRecord[] {
   if (accounts.length <= 1) return accounts
@@ -531,14 +603,16 @@ export async function fetchCredits(a0?: AccountRecord): Promise<{
   })
   if (r.status === 401) {
     if (!a.refresh) {
-      throw makeAuthExpiredError(`登录已失效 (HTTP 401${r.env?.msg ? `: ${r.env.msg}` : ''})`)
+      recordAccountHealth(a.id, { authExpired: true })
+      throw makeAuthExpiredError(formatWorkBuddyHttpError(401, r.text, r.wwwAuthenticate))
     }
     let refreshed: AccountRecord
     try {
       refreshed = await refreshAuth(a)
     } catch (refreshErr) {
       const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-      throw makeAuthExpiredError(`登录已失效：${msg}`)
+      recordAccountHealth(a.id, { authExpired: true })
+      throw makeAuthExpiredError(formatWorkBuddyHttpError(401, r.text, r.wwwAuthenticate, msg))
     }
     a = refreshed
     const nextRealm = resolveRealm(a.realm, a.domain)
@@ -549,7 +623,8 @@ export async function fetchCredits(a0?: AccountRecord): Promise<{
       body: {},
     })
     if (r.status === 401) {
-      throw makeAuthExpiredError(`登录已失效 (HTTP 401${r.env?.msg ? `: ${r.env.msg}` : ''})`)
+      recordAccountHealth(a.id, { authExpired: true })
+      throw makeAuthExpiredError(formatWorkBuddyHttpError(401, r.text, r.wwwAuthenticate))
     }
   }
   const data = dataOf(r) || {}
@@ -678,22 +753,75 @@ export async function loginPoll(
 }
 
 // ---- 每日签到（国内与国际版 5.12.5+ 均已开放）----
-async function meterPost(pathname: string, a: AccountRecord): Promise<{
+async function meterPost(pathname: string, a0: AccountRecord): Promise<{
+  ok: boolean
   status: number
   code: number
   msg: string
   data: any
+  authExpired?: boolean
 }> {
-  const realm = resolveRealm(a.realm, a.domain)
-  const r = await wbFetch(pathname, { realm, method: 'POST', headers: meterHeaders(a), body: {} })
+  let a = a0
+  let realm = resolveRealm(a.realm, a.domain)
+  let r = await wbFetch(pathname, { realm, method: 'POST', headers: meterHeaders(a), body: {} })
+
+  if (r.status === 401) {
+    let refreshErrMsg = ''
+    if (a.refresh) {
+      try {
+        a = await refreshAuth(a)
+        realm = resolveRealm(a.realm, a.domain)
+        r = await wbFetch(pathname, { realm, method: 'POST', headers: meterHeaders(a), body: {} })
+      } catch (refreshErr) {
+        refreshErrMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+      }
+    }
+    if (r.status === 401) {
+      recordAccountHealth(a.id, { authExpired: true })
+      return {
+        ok: false,
+        status: 401,
+        code: 401,
+        authExpired: true,
+        msg: formatWorkBuddyHttpError(401, r.text, r.wwwAuthenticate, refreshErrMsg),
+        data: null,
+      }
+    }
+  }
+
+  if (!r.ok) {
+    const code = Number.parseInt(String(r.env?.code ?? r.status), 10) || r.status
+    return {
+      ok: false,
+      status: r.status,
+      code,
+      msg: formatWorkBuddyHttpError(r.status, r.text, r.wwwAuthenticate),
+      data: null,
+    }
+  }
+
+  if (!r.jsonOk) {
+    return {
+      ok: false,
+      status: r.status,
+      code: -1,
+      msg: `WorkBuddy 响应非 JSON (HTTP ${r.status})`,
+      data: null,
+    }
+  }
+
   const code = Number.parseInt(String(r.env?.code ?? 0), 10) || 0
-  return { status: r.status, code, msg: r.env?.msg || '', data: r.env?.data || null }
+  return { ok: true, status: r.status, code, msg: r.env?.msg || '', data: r.env?.data || null }
 }
 
 export async function fetchCheckinStatus(a0?: AccountRecord): Promise<CheckinStatus> {
   const a = a0 || (await getAuth())
   if (!a) throw new Error('WorkBuddy 未登录')
   const r = await meterPost('/v2/billing/meter/checkin-activity-status', a)
+  if (!r.ok) {
+    if (r.authExpired) throw makeAuthExpiredError(r.msg)
+    throw new Error(r.msg)
+  }
   if (r.code) throw new Error(`签到状态查询失败 ${r.code}: ${r.msg}`)
   return (r.data || {}) as CheckinStatus
 }
@@ -707,6 +835,9 @@ export async function claimDailyCheckin(a0?: AccountRecord): Promise<{
   const a = a0 || (await getAuth())
   if (!a) throw new Error('WorkBuddy 未登录')
   const r = await meterPost('/v2/billing/meter/daily-checkin', a)
+  if (!r.ok) {
+    return { ok: false, already: false, msg: r.msg || `HTTP ${r.status}`, data: null }
+  }
   if (r.code === 0) return { ok: true, already: false, msg: r.msg || 'OK', data: r.data }
   if (r.code === 10001 || r.code === 1001) return { ok: true, already: true, msg: r.msg || '今天已签到', data: null }
   return { ok: false, already: false, msg: `${r.code}: ${r.msg}`, data: null }

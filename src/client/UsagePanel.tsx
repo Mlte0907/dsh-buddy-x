@@ -414,7 +414,7 @@ export function UsagePanel(): React.ReactElement {
                     {cooldownLeftMin > 0 ? (
                       <span
                         className={`${styles.chip} ${styles.chipWarn}`}
-                        title={`429 限流冷却至 ${new Date(cooldownUntil).toLocaleTimeString()}`}
+                        title={`限流/风控冷却至 ${new Date(cooldownUntil).toLocaleTimeString()}`}
                       >
                         冷却 · 剩 {cooldownLeftMin} 分
                       </span>
@@ -581,6 +581,7 @@ export function UsagePanel(): React.ReactElement {
                     ? styles.chipOk
                     : (r.status === 'error' || r.status === 'failed' ? styles.chipWarn : '')
                 }`}
+                title={r.msg || undefined}
               >
                 {r.name} · {r.status === 'claimed' ? '已领取' : r.status === 'already' ? '已签到' : r.status === 'failed' ? '未成功' : '出错'}
               </span>

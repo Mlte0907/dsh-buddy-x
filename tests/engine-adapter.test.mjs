@@ -257,7 +257,7 @@ test('adapter: forwards tool/read_image attachments after adjacent tool messages
   assert.equal(imgMsg.content[1].image_url.url, `data:image/jpeg;base64,${Buffer.from('fake-img-bytes').toString('base64')}`)
 })
 
-test('adapter: imageRequestTarget supplies maxImageBytes and loadImages falls back to DSH object store', async () => {
+test('adapter: imageRequestTarget supplies maxImageBytes+imageTargetBytes and loadImages falls back on projection failure', async () => {
   const { WorkBuddyAdapter } = await import('../lib/host/adapter.js')
   const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'buddyx-dshhome-'))
   const prevHome = process.env.DSH_HOME
@@ -282,10 +282,12 @@ test('adapter: imageRequestTarget supplies maxImageBytes and loadImages falls ba
   })
 
   try {
-    const map = await adapter.loadImages([
+    const map = await adapter.loadImages('deepseek-v4.1-flash', [
       { role: 'tool', content: [{ type: 'image', attachment: { attachmentId: `sha256:${hash}`, mediaType: 'image/jpeg', width: 213, height: 320, bytes: 11389 } }] },
     ])
     assert.ok(seenTarget && seenTarget.maxImageBytes >= 11389)
+    assert.deepEqual(Object.keys(seenTarget).sort(), ['height', 'imageTargetBytes', 'maxImageBytes', 'width'], 'target 必须是 0.4 ImageRequestTarget 形状')
+    assert.ok(seenTarget.imageTargetBytes <= seenTarget.maxImageBytes, 'imageTargetBytes 不得超过 maxImageBytes')
     const loaded = map.get(`sha256:${hash}`)
     assert.ok(loaded)
     assert.deepEqual(loaded.data, payload)

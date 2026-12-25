@@ -1,0 +1,406 @@
+/**
+ * 防同 IP / 同号高频 + 跨号自动轮换的并发与速率调度层。
+ *
+ * 设计目标：
+ * - 单号绝不并发（默认 maxConcurrencyPerAccount = 1），避免同会话/同令牌被上游判定异常。
+ * - 单号请求保持最小间隔（默认 4s）及 60s 滑动窗口上限（默认 8 次）。
+ * - 同 IP / 同域保持全局并发上限（默认 2）、最小间隔（默认 1.2s + 0~300ms 抖动）及 60s RPM 上限（默认 20）。
+ * - 多账号模式（roundrobin / most-credits）下优先选择空闲、已冷却且不同于上次使用的账号。
+ * - 同一次聊天请求内的故障切号（failover）默认跳过同域间隔，避免切号卡顿。
+ */
+import type { AccountRealm } from '../shared/types.js'
+
+const WINDOW_MS = 60_000
+
+export interface PacingConfig {
+  maxConcurrencyPerAccount: number
+  minAccountIntervalMs: number
+  maxAccountRpm: number
+  maxConcurrencyPerRealm: number
+  minRealmIntervalMs: number
+  realmJitterMs: number
+  maxRealmRpm: number
+  skipRealmSpacingOnFailover: boolean
+}
+
+interface AccountStat {
+  inFlight: number
+  lastRequestAt: number
+  recentStarts: number[]
+}
+
+interface RealmStat {
+  inFlight: number
+  lastRequestAt: number
+  recentStarts: number[]
+  lastAccountId: string
+}
+
+function parsePositiveInt(envVal: string | undefined, fallback: number): number {
+  if (envVal === undefined || envVal.trim() === '') return fallback
+  const n = Number(envVal)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return fallback
+  return n
+}
+
+function parseNonNegativeInt(envVal: string | undefined, fallback: number): number {
+  if (envVal === undefined || envVal.trim() === '') return fallback
+  const n = Number(envVal)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) return fallback
+  return n
+}
+
+function defaultConfigFromEnv(): PacingConfig {
+  return {
+    maxConcurrencyPerAccount: parsePositiveInt(process.env.DSH_BUDDY_X_MAX_CONCURRENCY_PER_ACCOUNT, 1),
+    minAccountIntervalMs: parseNonNegativeInt(process.env.DSH_BUDDY_X_MIN_ACCOUNT_INTERVAL_MS, 4000),
+    maxAccountRpm: parsePositiveInt(process.env.DSH_BUDDY_X_MAX_ACCOUNT_RPM, 8),
+    maxConcurrencyPerRealm: parsePositiveInt(process.env.DSH_BUDDY_X_MAX_CONCURRENCY_PER_REALM, 2),
+    minRealmIntervalMs: parseNonNegativeInt(process.env.DSH_BUDDY_X_MIN_REALM_INTERVAL_MS, 1200),
+    realmJitterMs: parseNonNegativeInt(process.env.DSH_BUDDY_X_REALM_JITTER_MS, 300),
+    maxRealmRpm: parsePositiveInt(process.env.DSH_BUDDY_X_MAX_REALM_RPM, 20),
+    skipRealmSpacingOnFailover: true,
+  }
+}
+
+let activeConfig: PacingConfig = defaultConfigFromEnv()
+
+const accountStats = new Map<string, AccountStat>()
+const realmStats = new Map<AccountRealm, RealmStat>()
+const waiters = new Set<() => void>()
+
+export function configurePacing(patch: Partial<PacingConfig>): PacingConfig {
+  activeConfig = {
+    maxConcurrencyPerAccount:
+      typeof patch.maxConcurrencyPerAccount === 'number' && Number.isInteger(patch.maxConcurrencyPerAccount) && patch.maxConcurrencyPerAccount > 0
+        ? patch.maxConcurrencyPerAccount
+        : activeConfig.maxConcurrencyPerAccount,
+    minAccountIntervalMs:
+      typeof patch.minAccountIntervalMs === 'number' && Number.isInteger(patch.minAccountIntervalMs) && patch.minAccountIntervalMs >= 0
+        ? patch.minAccountIntervalMs
+        : activeConfig.minAccountIntervalMs,
+    maxAccountRpm:
+      typeof patch.maxAccountRpm === 'number' && Number.isInteger(patch.maxAccountRpm) && patch.maxAccountRpm > 0
+        ? patch.maxAccountRpm
+        : activeConfig.maxAccountRpm,
+    maxConcurrencyPerRealm:
+      typeof patch.maxConcurrencyPerRealm === 'number' && Number.isInteger(patch.maxConcurrencyPerRealm) && patch.maxConcurrencyPerRealm > 0
+        ? patch.maxConcurrencyPerRealm
+        : activeConfig.maxConcurrencyPerRealm,
+    minRealmIntervalMs:
+      typeof patch.minRealmIntervalMs === 'number' && Number.isInteger(patch.minRealmIntervalMs) && patch.minRealmIntervalMs >= 0
+        ? patch.minRealmIntervalMs
+        : activeConfig.minRealmIntervalMs,
+    realmJitterMs:
+      typeof patch.realmJitterMs === 'number' && Number.isInteger(patch.realmJitterMs) && patch.realmJitterMs >= 0
+        ? patch.realmJitterMs
+        : activeConfig.realmJitterMs,
+    maxRealmRpm:
+      typeof patch.maxRealmRpm === 'number' && Number.isInteger(patch.maxRealmRpm) && patch.maxRealmRpm > 0
+        ? patch.maxRealmRpm
+        : activeConfig.maxRealmRpm,
+    skipRealmSpacingOnFailover:
+      typeof patch.skipRealmSpacingOnFailover === 'boolean'
+        ? patch.skipRealmSpacingOnFailover
+        : activeConfig.skipRealmSpacingOnFailover,
+  }
+  notifyWaiters()
+  return { ...activeConfig }
+}
+
+export function resetPacingState(): void {
+  activeConfig = defaultConfigFromEnv()
+  accountStats.clear()
+  realmStats.clear()
+  notifyWaiters()
+}
+
+function getAccountStat(accountId: string): AccountStat {
+  let s = accountStats.get(accountId)
+  if (!s) {
+    s = { inFlight: 0, lastRequestAt: 0, recentStarts: [] }
+    accountStats.set(accountId, s)
+  }
+  return s
+}
+
+function getRealmStat(realm: AccountRealm): RealmStat {
+  let s = realmStats.get(realm)
+  if (!s) {
+    s = { inFlight: 0, lastRequestAt: 0, recentStarts: [], lastAccountId: '' }
+    realmStats.set(realm, s)
+  }
+  return s
+}
+
+function pruneWindow(arr: number[], now: number): void {
+  const cutoff = now - WINDOW_MS
+  let idx = 0
+  while (idx < arr.length && arr[idx] <= cutoff) idx++
+  if (idx > 0) arr.splice(0, idx)
+}
+
+function accountWaitMs(accountId: string, now: number): number {
+  const s = accountStats.get(accountId)
+  if (!s) return 0
+  pruneWindow(s.recentStarts, now)
+  let wait = 0
+  if (activeConfig.minAccountIntervalMs > 0 && s.lastRequestAt > 0) {
+    const gap = s.lastRequestAt + activeConfig.minAccountIntervalMs - now
+    if (gap > wait) wait = gap
+  }
+  if (s.recentStarts.length >= activeConfig.maxAccountRpm) {
+    const oldest = s.recentStarts[s.recentStarts.length - activeConfig.maxAccountRpm]
+    const rpmWait = oldest + WINDOW_MS - now
+    if (rpmWait > wait) wait = rpmWait
+  }
+  return wait > 0 ? wait : 0
+}
+
+function realmWaitMs(realm: AccountRealm, now: number, isFailover: boolean): number {
+  const s = realmStats.get(realm)
+  if (!s) return 0
+  pruneWindow(s.recentStarts, now)
+  let wait = 0
+  const skipSpacing = isFailover && activeConfig.skipRealmSpacingOnFailover
+  if (!skipSpacing && activeConfig.minRealmIntervalMs > 0 && s.lastRequestAt > 0) {
+    const gap = s.lastRequestAt + activeConfig.minRealmIntervalMs - now
+    if (gap > wait) wait = gap
+  }
+  if (s.recentStarts.length >= activeConfig.maxRealmRpm) {
+    const oldest = s.recentStarts[s.recentStarts.length - activeConfig.maxRealmRpm]
+    const rpmWait = oldest + WINDOW_MS - now
+    if (rpmWait > wait) wait = rpmWait
+  }
+  return wait > 0 ? wait : 0
+}
+
+function notifyWaiters(): void {
+  if (waiters.size === 0) return
+  const snapshot = [...waiters]
+  waiters.clear()
+  for (const fn of snapshot) {
+    try { fn() } catch {}
+  }
+}
+
+function makeAbortError(signal: AbortSignal): Error {
+  const r = signal.reason
+  if (r instanceof Error) return r
+  const err = new Error(typeof r === 'string' && r ? r : 'The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(makeAbortError(signal))
+  if (ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(makeAbortError(signal!))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function waitForReleaseOrTimeout(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(makeAbortError(signal))
+  return new Promise<void>((resolve, reject) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      waiters.delete(onRelease)
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }
+    const onRelease = () => done()
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      waiters.delete(onRelease)
+      reject(makeAbortError(signal!))
+    }
+    const timer = setTimeout(done, Math.max(1, ms))
+    timer.unref?.()
+    waiters.add(onRelease)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export function rankCandidatesForAntiBurst<T extends { id: string }>(
+  candidates: T[],
+  realm: AccountRealm,
+  options?: { pinFirst?: boolean; now?: number },
+): T[] {
+  if (candidates.length <= 1 || options?.pinFirst === true) return candidates.slice()
+  const now = options?.now ?? Date.now()
+  const lastId = realmStats.get(realm)?.lastAccountId || ''
+
+  const decorated = candidates.map((item, idx) => {
+    const s = accountStats.get(item.id)
+    const inFlight = s?.inFlight ?? 0
+    const lastRequestAt = s?.lastRequestAt ?? 0
+    if (s) pruneWindow(s.recentStarts, now)
+    const recentCount = s?.recentStarts.length ?? 0
+    const waitMs = accountWaitMs(item.id, now)
+    const isLast = Boolean(lastId && item.id === lastId)
+    const full = inFlight >= activeConfig.maxConcurrencyPerAccount
+
+    let tier: number
+    if (!full && waitMs === 0 && !isLast) tier = 0
+    else if (!full && waitMs === 0) tier = 1
+    else if (!full) tier = 2
+    else tier = 3
+
+    return { item, idx, tier, waitMs, recentCount, isLast, inFlight, lastRequestAt }
+  })
+
+  decorated.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier
+    if (a.tier === 2) {
+      if (a.waitMs !== b.waitMs) return a.waitMs - b.waitMs
+      if (a.recentCount !== b.recentCount) return a.recentCount - b.recentCount
+      if (a.isLast !== b.isLast) return a.isLast ? 1 : -1
+      return a.idx - b.idx
+    }
+    if (a.tier === 3) {
+      if (a.inFlight !== b.inFlight) return a.inFlight - b.inFlight
+      if (a.lastRequestAt !== b.lastRequestAt) return a.lastRequestAt - b.lastRequestAt
+      return a.idx - b.idx
+    }
+    return a.idx - b.idx
+  })
+
+  return decorated.map((d) => d.item)
+}
+
+export interface AcquireSlotOptions {
+  signal?: AbortSignal
+  pinFirst?: boolean
+  isFailover?: boolean
+}
+
+export interface AcquiredSlot<T> {
+  account: T
+  release: () => void
+}
+
+export async function acquireCandidateSlot<T extends { id: string }>(
+  candidates: T[],
+  realm: AccountRealm,
+  options?: AcquireSlotOptions,
+): Promise<AcquiredSlot<T>> {
+  if (candidates.length === 0) {
+    throw new Error('没有可用的 WorkBuddy 账号候选')
+  }
+  const signal = options?.signal
+  const pinFirst = options?.pinFirst === true
+  const isFailover = options?.isFailover === true
+
+  for (;;) {
+    if (signal?.aborted) throw makeAbortError(signal)
+    const now = Date.now()
+    const rStat = getRealmStat(realm)
+
+    // 1. 区域（同 IP）级并发与间隔门禁
+    if (rStat.inFlight >= activeConfig.maxConcurrencyPerRealm) {
+      await waitForReleaseOrTimeout(200, signal)
+      continue
+    }
+    const rWait = realmWaitMs(realm, now, isFailover)
+    if (rWait > 0) {
+      const jitter = activeConfig.realmJitterMs > 0 ? Math.floor(Math.random() * activeConfig.realmJitterMs) : 0
+      await sleepWithSignal(rWait + jitter, signal)
+      continue
+    }
+
+    // 2. 同一同步微任务内原子选号并占位
+    const ranked = rankCandidatesForAntiBurst(candidates, realm, { pinFirst, now })
+    const eligible = pinFirst ? [ranked[0]] : ranked
+
+    let chosen: T | undefined
+    let shortestWait = Infinity
+    for (const c of eligible) {
+      const aStat = getAccountStat(c.id)
+      const waitMs = accountWaitMs(c.id, now)
+      if (aStat.inFlight < activeConfig.maxConcurrencyPerAccount && waitMs === 0) {
+        chosen = c
+        break
+      }
+      if (aStat.inFlight < activeConfig.maxConcurrencyPerAccount && waitMs < shortestWait) {
+        shortestWait = waitMs
+      }
+    }
+
+    if (chosen) {
+      const aStat = getAccountStat(chosen.id)
+      pruneWindow(aStat.recentStarts, now)
+      pruneWindow(rStat.recentStarts, now)
+      aStat.inFlight++
+      aStat.lastRequestAt = now
+      aStat.recentStarts.push(now)
+      rStat.inFlight++
+      rStat.lastRequestAt = now
+      rStat.recentStarts.push(now)
+      rStat.lastAccountId = chosen.id
+
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        aStat.inFlight = Math.max(0, aStat.inFlight - 1)
+        rStat.inFlight = Math.max(0, rStat.inFlight - 1)
+        notifyWaiters()
+      }
+      return { account: chosen, release }
+    }
+
+    // 3. 无立即可用账号：等待释放信号或最短冷却
+    if (Number.isFinite(shortestWait) && shortestWait > 0) {
+      await waitForReleaseOrTimeout(Math.min(shortestWait, 1000), signal)
+    } else {
+      await waitForReleaseOrTimeout(150, signal)
+    }
+  }
+}
+
+export interface PacingSnapshot {
+  config: PacingConfig
+  realms: Record<string, { inFlight: number; recentCount: number; lastAccountId: string }>
+  accounts: Record<string, { inFlight: number; recentCount: number; lastRequestAt: number }>
+}
+
+export function getPacingSnapshot(now = Date.now()): PacingSnapshot {
+  const realms: PacingSnapshot['realms'] = {}
+  for (const [realm, s] of realmStats) {
+    pruneWindow(s.recentStarts, now)
+    realms[realm] = {
+      inFlight: s.inFlight,
+      recentCount: s.recentStarts.length,
+      lastAccountId: s.lastAccountId,
+    }
+  }
+  const accounts: PacingSnapshot['accounts'] = {}
+  for (const [id, s] of accountStats) {
+    pruneWindow(s.recentStarts, now)
+    accounts[id] = {
+      inFlight: s.inFlight,
+      recentCount: s.recentStarts.length,
+      lastRequestAt: s.lastRequestAt,
+    }
+  }
+  return {
+    config: { ...activeConfig },
+    realms,
+    accounts,
+  }
+}

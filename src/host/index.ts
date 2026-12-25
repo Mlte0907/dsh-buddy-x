@@ -34,6 +34,7 @@ import {
 } from './catalog.js'
 import { envDiagnostics, installLiveSection } from './compat.js'
 import { detectMagpie, MAGPIE_INSTALL_URL, readMode, writeMode } from './mode.js'
+import { getPacingSnapshot } from './pacing.js'
 import { snapshot } from './snapshot.js'
 import { configFile, readJsonSafe, writeJsonAtomic } from './storage.js'
 
@@ -173,25 +174,25 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
   ])
   if (typeof ctx.llm.registerModelDiscovery === 'function') {
     try {
-      ctx.llm.registerModelDiscovery('buddy-x', async () => {
+      // 0.4 契约：发现结果是扁平 LlmDiscoveredModel = { id, name?, contextWindow?, maxTokens?, inputModalities? }
+      // （dsh-llm/src/types.ts:347-358）。宿主 discoverModels 只拷贝这五个字段，旧的
+      // { provider, context: { contextWindow }, defaultMaxTokens } 嵌套会被静默过滤丢弃。
+      // 按 request.provider 区分路由：workbuddy → CN 目录，workbuddy-ai → 国际目录，
+      // 未指定（baseURL 草稿）→ 两者合并。
+      const toDiscovered = (m: { id: string; name?: string; contextWindow?: number; maxTokens?: number; inputModalities?: readonly string[] }) => ({
+        id: m.id,
+        name: m.name,
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+        inputModalities: (m.inputModalities || ['text']).slice(),
+      })
+      ctx.llm.registerModelDiscovery('buddy-x', async (request?: { provider?: string }) => {
         await refreshGlobalIfSignedIn(false)
-        const cnEntries = cnModels.map((m) => ({
-          provider: 'workbuddy',
-          id: m.id,
-          name: m.name,
-          inputModalities: (m.inputModalities || ['text']).slice(),
-          context: { contextWindow: m.contextWindow },
-          defaultMaxTokens: m.maxTokens,
-        }))
-        const globalEntries = globalModels().map((m) => ({
-          provider: 'workbuddy-ai',
-          id: m.id,
-          name: m.name,
-          inputModalities: (m.inputModalities || ['text']).slice(),
-          context: { contextWindow: m.contextWindow },
-          defaultMaxTokens: m.maxTokens,
-        }))
-        return [...cnEntries, ...globalEntries]
+        const provider = typeof request?.provider === 'string' ? request.provider : ''
+        const entries: ReturnType<typeof toDiscovered>[] = []
+        if (provider !== 'workbuddy-ai') entries.push(...cnModels.map(toDiscovered))
+        if (provider !== 'workbuddy') entries.push(...globalModels().map(toDiscovered))
+        return entries
       })
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
@@ -496,6 +497,7 @@ function applyInner(ctx: any, config?: Record<string, any>): void {
         ok: true,
         provider: 'workbuddy',
         env: envDiagnostics(ctx),
+        pacing: getPacingSnapshot(),
         at: Date.now(),
       })
     },

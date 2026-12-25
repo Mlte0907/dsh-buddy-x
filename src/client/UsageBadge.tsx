@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom'
 import type { UsageSnapshot } from '../shared/types.js'
+import { currentProviderId, isWorkbuddyProvider, isGlobalProvider } from './provider-detect.js'
 import styles from './styles.module.css'
 
 const SNAPSHOT_ENDPOINT = '/api/dsh-buddy-x/snapshot'
@@ -52,28 +53,6 @@ function fmtDate(iso: string | null | undefined): string {
   }
 }
 
-function currentModelId(): string {
-  try {
-    const inTrigger = document.querySelector('button[aria-haspopup="menu"] [data-model-id]')
-    if (inTrigger) return inTrigger.getAttribute('data-model-id') || ''
-    const slot = document.querySelector('[data-slot="conversation.input.model.label"]')
-    const owner = slot?.closest?.('[data-model-id]')
-    if (owner) return owner.getAttribute('data-model-id') || ''
-    const any = document.querySelector('[data-model-id]')
-    return any?.getAttribute('data-model-id') || ''
-  } catch {
-    return ''
-  }
-}
-
-function isWorkbuddyModelId(id: string): boolean {
-  return /workbuddy/i.test(id)
-}
-
-function isGlobalModelId(id: string): boolean {
-  return /workbuddy-ai/i.test(id)
-}
-
 function Ring(props: { ratio: number; color: string; size?: number; stroke?: number }): React.ReactElement {
   const ratio = Math.max(0, Math.min(1, props.ratio))
   const r = 9
@@ -123,9 +102,11 @@ export function UsageBadge(): React.ReactElement | null {
 
   React.useEffect(() => {
     const detect = () => {
-      const id = currentModelId()
-      setWbModel(isWorkbuddyModelId(id))
-      setWbGlobal(isGlobalModelId(id))
+      // 0.4 契约：用 data-provider-id 判定当前路由（workbuddy / workbuddy-ai）；
+      // data-model-id 是裸模型 id，不能用作宿主判定。
+      const provider = currentProviderId()
+      setWbModel(isWorkbuddyProvider(provider))
+      setWbGlobal(isGlobalProvider(provider))
     }
     detect()
     const timer = setInterval(detect, 1200)

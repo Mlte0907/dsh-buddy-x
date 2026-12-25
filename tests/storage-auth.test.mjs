@@ -271,3 +271,97 @@ test('auth: realm resolution, UA headers, refresh singleflight, and realm-scoped
   fs.rmSync(target, { recursive: true, force: true })
   fs.rmSync(legacy, { recursive: true, force: true })
 })
+
+test('auth: claimDailyCheckin and fetchCheckinStatus reject 401 HTML and auto-refresh once when possible', async () => {
+  const { target, legacy } = setupIsolatedEnv()
+  const auth = await import('../lib/host/auth.js')
+  auth.clearAccountHealth()
+  const origFetch = globalThis.fetch
+  const future = Date.now() + 3600_000
+  const apisix401Html = '<html><head><title>401 Authorization Required</title></head><body>openresty APISIX</body></html>'
+  const wwwAuth = 'Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"'
+
+  try {
+    // Case 1: 401 HTML with no refresh -> never fake success, sets authExpired
+    const accNoRefresh = auth.addAccount({ id: 'ck1', name: 'NoRef', uid: 'uck1', access: 'dead-tok', refresh: '', expires: future })
+    globalThis.fetch = async () => new Response(apisix401Html, { status: 401, headers: { 'www-authenticate': wwwAuth } })
+
+    const claimFail = await auth.claimDailyCheckin(accNoRefresh)
+    assert.equal(claimFail.ok, false)
+    assert.equal(claimFail.already, false)
+    assert.ok(!claimFail.msg.includes('<html>'))
+    assert.match(claimFail.msg, /Session has been revoked/)
+    assert.equal(auth.getAccountHealth('ck1')?.authExpired, true)
+
+    await assert.rejects(
+      () => auth.fetchCheckinStatus(accNoRefresh),
+      (err) => err && err.authExpired === true && /Session has been revoked/.test(err.message),
+    )
+
+    // Case 2: 200 non-JSON HTML -> rejected instead of silent code=0
+    globalThis.fetch = async () => new Response('<html>blocked</html>', { status: 200 })
+    const nonJson = await auth.claimDailyCheckin(accNoRefresh)
+    assert.equal(nonJson.ok, false)
+    assert.match(nonJson.msg, /非 JSON/)
+
+    // Case 3: 401 followed by successful refresh -> retries once and succeeds
+    const accWithRefresh = auth.addAccount({ id: 'ck2', name: 'WithRef', uid: 'uck2', access: 'stale-tok', refresh: 'ref-ck2', expires: future })
+    let calls = 0
+    globalThis.fetch = async (url, opts) => {
+      calls++
+      if (String(url).includes('/token/refresh')) {
+        return new Response(JSON.stringify({ code: 0, data: { accessToken: 'fresh-tok', refreshToken: 'ref-ck2-new', expiresIn: 7200 } }), { status: 200 })
+      }
+      if (opts.headers.authorization === 'Bearer stale-tok') {
+        return new Response(apisix401Html, { status: 401, headers: { 'www-authenticate': wwwAuth } })
+      }
+      return new Response(JSON.stringify({ code: 0, msg: 'OK', data: { today_credit: 25 } }), { status: 200 })
+    }
+    const okClaim = await auth.claimDailyCheckin(accWithRefresh)
+    assert.equal(okClaim.ok, true)
+    assert.equal(okClaim.already, false)
+    assert.equal(calls, 3)
+  } finally {
+    globalThis.fetch = origFetch
+    auth.clearAccountHealth()
+    fs.rmSync(target, { recursive: true, force: true })
+    fs.rmSync(legacy, { recursive: true, force: true })
+  }
+})
+
+test('snapshot: successful fetchCredits preserves existing chat cooldownUntil', async () => {
+  const { target, legacy } = setupIsolatedEnv()
+  const auth = await import('../lib/host/auth.js')
+  const { snapshot } = await import('../lib/host/snapshot.js')
+  auth.clearAccountHealth()
+  const origFetch = globalThis.fetch
+
+  try {
+    const future = Date.now() + 3600_000
+    auth.addAccount({ id: 'sn1', name: 'CooldownKeep', uid: 'usn1', access: 'tok-sn1', expires: future })
+    const cooldownTarget = Date.now() + 15 * 60_000
+    auth.recordAccountHealth('sn1', { cooldownUntil: cooldownTarget, authExpired: true })
+
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      code: 0,
+      data: {
+        SubscriptionPackageName: '体验版',
+        IsPaidUser: false,
+        Packages: [{ CycleTotalCapacity: 1000, CycleUsedCapacity: 100, CycleRemainCapacity: 900 }],
+        CreditGroups: [],
+      },
+    }), { status: 200 })
+
+    const snap = await snapshot({ mode: 'direct', fallbackMagpie: false })
+    assert.equal(snap.ok, true)
+    const health = auth.getAccountHealth('sn1')
+    assert.equal(health?.authExpired, false)
+    assert.equal(health?.remainingCredits, 900)
+    assert.equal(health?.cooldownUntil, cooldownTarget)
+  } finally {
+    globalThis.fetch = origFetch
+    auth.clearAccountHealth()
+    fs.rmSync(target, { recursive: true, force: true })
+    fs.rmSync(legacy, { recursive: true, force: true })
+  }
+})
