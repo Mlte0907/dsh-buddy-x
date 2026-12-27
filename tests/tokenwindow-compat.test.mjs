@@ -137,6 +137,11 @@ test('catalog: merges latest WorkBuddy snapshot models and filters internal/expe
   assert.ok(!merged.some((m) => m.id === 'hy4dev1128a-exp1'))
   assert.ok(!merged.some((m) => m.id === 'hunyuan-image-alpha'))
 
+  // Free label must strictly follow actual x0.00 multiplier (never hardcoded).
+  const { formatModelDisplayName } = await import('../lib/host/catalog.js')
+  assert.equal(formatModelDisplayName('kimi-k3.2-flash', 'Kimi-K3.2-Flash', 'x0.10', 'global'), 'Kimi-K3.2-Flash · x0.10')
+  assert.equal(formatModelDisplayName('hy4.1-flash', 'Hy4.1 flash', 'x0.00', 'global'), 'Hy4.1 flash (免费) · x0.00')
+
   const meta = resolveModelMetadata('workbuddy', 'future-pro', undefined, { contextWindow: 128000, maxTokens: 8192 })
   assert.equal(meta.context.contextWindow, 1000000)
   assert.equal(meta.defaultMaxTokens, 65536)
@@ -161,6 +166,14 @@ test('catalog: merges latest WorkBuddy snapshot models and filters internal/expe
   )
   const overridden = buildModelList({ snapshotDir: snapDir })
   assert.equal(overridden.find((m) => m.id === 'deepseek-v4.1-flash')?.name, 'DeepSeek-V4.1-Flash · x0.05')
+
+  // Default Config.knownModels is [] -> still merges the latest local snapshot file.
+  const withEmptyDefault = buildModelList({ knownModels: [], snapshotDir: snapDir })
+  assert.equal(withEmptyDefault.find((m) => m.id === 'deepseek-v4.1-flash')?.name, 'DeepSeek-V4.1-Flash · x0.05')
+
+  // Explicit non-empty knownModels overrides the merged catalog.
+  const withExplicit = buildModelList({ knownModels: ['custom-only'], snapshotDir: snapDir })
+  assert.deepEqual(withExplicit.map((m) => m.id), ['custom-only'])
 
   fs.rmSync(snapDir, { recursive: true, force: true })
 })
@@ -206,7 +219,7 @@ test('catalog: fetchGlobalModels probes /v3/config, caches, merges, and sets pre
     assert.ok(gList.some((m) => m.id === 'gpt-6.1-terra'))
     assert.ok(gList.some((m) => m.id === 'gemini-4-argon'))
     assert.ok(gList.some((m) => m.id === 'grok-4.7'))
-    assert.equal(gList.find((m) => m.id === 'kimi-k3.2-flash')?.name, 'Kimi-K3.2-Flash (免费) · x0.00')
+    assert.equal(gList.find((m) => m.id === 'kimi-k3.2-flash')?.name, 'Kimi-K3.2-Flash · x0.10')
     assert.equal(gList.find((m) => m.id === 'kimi-k3.2-flash-paid')?.name, 'Kimi-K3.2-Flash · x0.10')
     assert.equal(gList.find((m) => m.id === 'deepseek-v4.1-flash')?.name, 'DeepSeek-V4.1-Flash (免费) · x0.00')
     assert.equal(gList.find((m) => m.id === 'deepseek-v4.1-flash-sg')?.name, 'DeepSeek-V4.1-Flash (SG) · x0.11')

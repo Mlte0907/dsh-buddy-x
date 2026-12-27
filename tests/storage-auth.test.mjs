@@ -381,3 +381,45 @@ test('snapshot: successful fetchCredits preserves existing chat cooldownUntil', 
     fs.rmSync(legacy, { recursive: true, force: true })
   }
 })
+
+test('snapshot: realm=global never falls back to CN account when global fails', async () => {
+  const { target, legacy } = setupIsolatedEnv()
+  const auth = await import('../lib/host/auth.js')
+  const { snapshot, clearSnapshotCache } = await import('../lib/host/snapshot.js')
+  auth.clearAccountHealth()
+  clearSnapshotCache()
+  const origFetch = globalThis.fetch
+
+  try {
+    const future = Date.now() + 3600_000
+    auth.addAccount({ id: 'cn-ok', name: 'CNOk', uid: 'ucn', access: 'tok-cn', domain: 'www.workbuddy.cn', realm: 'cn', expires: future })
+    auth.addAccount({ id: 'gl-bad', name: 'GlobalBad', uid: 'ugl', access: 'tok-gl', domain: 'www.workbuddy.ai', realm: 'global', expires: future })
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('workbuddy.ai')) {
+        return new Response(JSON.stringify({ msg: 'revoked' }), { status: 401 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          SubscriptionPackageName: '体验版',
+          IsPaidUser: false,
+          Packages: [{ CycleTotalCapacity: 5000, CycleUsedCapacity: 100, CycleRemainCapacity: 4900 }],
+          CreditGroups: [],
+        },
+      }), { status: 200 })
+    }
+
+    const snap = await snapshot({ mode: 'direct', fallbackMagpie: false, realm: 'global', force: true, staggerMs: 0 })
+    assert.equal(snap.ok, false)
+    assert.equal(snap.provider, 'workbuddy-ai')
+    assert.equal(snap.label, 'WorkBuddy AI')
+    assert.equal(snap.credits, undefined)
+  } finally {
+    globalThis.fetch = origFetch
+    auth.clearAccountHealth()
+    clearSnapshotCache()
+    fs.rmSync(target, { recursive: true, force: true })
+    fs.rmSync(legacy, { recursive: true, force: true })
+  }
+})

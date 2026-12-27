@@ -66,7 +66,10 @@ const z = loadSchemaLib()
 export const Config = z
   ? z.object({
       displayName: z.string().default('WorkBuddy'),
-      knownModels: z.array(z.string()).default(MODELS.map((m) => m.id)),
+      // Empty default means "not explicitly overridden": buildModelList merges
+      // the 21 built-in CN models with local product-snapshot models. Supplying
+      // a non-empty list still overrides the catalog explicitly.
+      knownModels: z.array(z.string()).default([]),
       extraModels: z.array(z.string()).default([]),
       defaultContextWindow: z.number().default(1000000),
       maxTokens: z.number().default(128000),
